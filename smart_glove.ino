@@ -2,8 +2,11 @@
 #include <BleKeyboard.h>
 BleKeyboard bleKeyboard("Smart Glove", "Anakom978", 100);
 
-int currentMode = 0;
-const int TOTAL_MODES = 3;
+TaskHandle_t DashboardTaskHandle;
+TaskHandle_t DisplayTaskHandle; // <-- ADD THIS
+
+int currentMode = 1;
+const int TOTAL_MODES = 4;
 
 int latestPattern = 0;          // Tracks raw, flickering state
 int stablePattern = 0;          // The confirmed, settled state
@@ -15,9 +18,13 @@ bool fingerState[4] = {false, false, false, false};
 int history[4] = {0, 0, 0, 0};
 unsigned long lastGestureTime = 0;
 
+// --- DASHBOARD VARIABLES ---
+String lastAction = "Waiting..."; 
+int currentRaw[4] = {0, 0, 0, 0}; // To hold raw values for the dashboard
+
 // Helper function to slide new gestures into our history
 void pushGesture(int pattern) {
-  if (pattern == 0b0000) return; // Ignore open hand so it doesn't clutter history!
+  // if (pattern == 0b0000) return; // Ignore open hand so it doesn't clutter history!
   
   history[0] = history[1];
   history[1] = history[2];
@@ -43,8 +50,8 @@ SevSeg sevseg; // Create the display object
 const int PIN_SW_OPEN = 33;   // Toggle switch side 1 (Open Hand)
 const int PIN_SW_CLOSE = 22;  // Toggle switch side 2 (Closed Hand)
 
-const int PIN_LED_OPEN = 4;  // LED for Open Hand (Maybe use a Green LED?)
-const int PIN_LED_CLOSE = 5; // LED for Closed Hand (Maybe use a Red LED?)
+const int PIN_LED_OPEN = 4;  // LED for Open Hand 
+const int PIN_LED_CLOSE = 5; // LED for Closed Hand 
 
 const int FINGERS[4] = {35, 34, 39, 36}; // Your analog pins
 
@@ -55,34 +62,49 @@ int maxVals[4] = {4095, 4095, 4095, 4095};
 const int BUFFER = 150; 
 bool calibrationLock = false; 
 
-void pressKeys(int mode, int pattern) {
-  if (mode == 0) { // --- SET 0: ARROW KEYS ---
+// --- UNIVERSAL BLINKER VARIABLES ---
+unsigned long blinkTimer = 0;
+int blinkState = 0; 
+int longsRemaining = 0;
+int shortsRemaining = 0;
+int currentBlinkTarget = -1; // Tracks what number we are currently blinking
+
+const int BLINK_SHORT = 150;  // 150ms for a value of 1
+const int BLINK_LONG = 600;   // 600ms for a value of 5
+const int BLINK_GAP = 200;    // Time between blinks
+const int BLINK_PAUSE = 2000; // 2-second pause before repeating
+
+String pressKeys(int mode, int pattern) {
+  String actionName = "-"; // Default to "-" if nothing is pressed
+
+  if (mode == 1) { 
     switch (pattern) {
-      case 0b0001: bleKeyboard.press(KEY_LEFT_ARROW);  break;
-      case 0b0010: bleKeyboard.press(KEY_DOWN_ARROW);  break;
-      case 0b0100: bleKeyboard.press(KEY_UP_ARROW);    break;
-      case 0b1000: bleKeyboard.press(KEY_RIGHT_ARROW); break;
+      case 0b0001: bleKeyboard.press(KEY_LEFT_ARROW);  actionName = "Left Arrow"; break;
+      case 0b0010: bleKeyboard.press(KEY_DOWN_ARROW);  actionName = "Down Arrow"; break;
+      case 0b0100: bleKeyboard.press(KEY_UP_ARROW);    actionName = "Up Arrow"; break;
+      case 0b1000: bleKeyboard.press(KEY_RIGHT_ARROW); actionName = "Right Arrow"; break;
     }
   } 
-  else if (mode == 1) { // --- SET 1: MEDIA CONTROLS ---
+  else if (mode == 2) { 
     switch (pattern) {
-      case 0b0001: bleKeyboard.press(KEY_MEDIA_PREVIOUS_TRACK); break;
-      case 0b0010: bleKeyboard.press(KEY_MEDIA_PLAY_PAUSE);     break;
-      case 0b0100: bleKeyboard.press(KEY_MEDIA_NEXT_TRACK);     break;
-      case 0b1000: bleKeyboard.press(KEY_MEDIA_MUTE);           break;
+      case 0b0001: bleKeyboard.press(KEY_MEDIA_PREVIOUS_TRACK); actionName = "Previous Track"; break;
+      case 0b0010: bleKeyboard.press(KEY_MEDIA_PLAY_PAUSE);     actionName = "Play/Pause"; break;
+      case 0b0100: bleKeyboard.press(KEY_MEDIA_NEXT_TRACK);     actionName = "Next Track"; break;
+      case 0b1000: bleKeyboard.press(KEY_MEDIA_MUTE);           actionName = "Mute"; break;
     }
   }
-  else if (mode == 2) { // --- SET 2: VOLUME CONTROLS ---
+  else if (mode == 3) { 
     switch (pattern) {
-      case 0b0001: bleKeyboard.press(KEY_MEDIA_VOLUME_DOWN); break;
-      case 0b0100: bleKeyboard.press(KEY_MEDIA_VOLUME_UP);   break;
-      // Add more if needed!
+      case 0b0001: bleKeyboard.press(KEY_MEDIA_VOLUME_DOWN); actionName = "Volume Down"; break;
+      case 0b0100: bleKeyboard.press(KEY_MEDIA_VOLUME_UP);   actionName = "Volume Up"; break;
     }
   }
+  
+  return actionName; // Send the name back to the main loop!
 }
 
 void releaseKeys(int mode, int pattern) {
-  if (mode == 0) { // --- SET 0: ARROW KEYS ---
+  if (mode == 1) { 
     switch (pattern) {
       case 0b0001: bleKeyboard.release(KEY_LEFT_ARROW);  break;
       case 0b0010: bleKeyboard.release(KEY_DOWN_ARROW);  break;
@@ -90,7 +112,7 @@ void releaseKeys(int mode, int pattern) {
       case 0b1000: bleKeyboard.release(KEY_RIGHT_ARROW); break;
     }
   } 
-  else if (mode == 1) { // --- SET 1: MEDIA CONTROLS ---
+  else if (mode == 2) {
     switch (pattern) {
       case 0b0001: bleKeyboard.release(KEY_MEDIA_PREVIOUS_TRACK); break;
       case 0b0010: bleKeyboard.release(KEY_MEDIA_PLAY_PAUSE);     break;
@@ -98,11 +120,77 @@ void releaseKeys(int mode, int pattern) {
       case 0b1000: bleKeyboard.release(KEY_MEDIA_MUTE);           break;
     }
   }
-  else if (mode == 2) { // --- SET 2: VOLUME CONTROLS ---
+  else if (mode == 3) { 
     switch (pattern) {
       case 0b0001: bleKeyboard.release(KEY_MEDIA_VOLUME_DOWN); break;
       case 0b0100: bleKeyboard.release(KEY_MEDIA_VOLUME_UP);   break;
     }
+  }
+}
+
+void bleKeyboard_print_with_delay(char *inputString) {
+  for (int i = 0; i < strlen(inputString); i++) {
+    char c = inputString[i]; // Access the character at the current index
+    bleKeyboard.print(c);
+    delay(20);
+  }
+}
+
+// HELPER 1: Flicker-free binary printer (Sends directly to USB without locking memory)
+void printBin4(int val) {
+  Serial.print(bitRead(val, 3)); // Thumb (F1)
+  Serial.print(bitRead(val, 2)); // Index (F2)
+  Serial.print(bitRead(val, 1)); // Middle (F3)
+  Serial.print(bitRead(val, 0)); // Ring (F4)
+}
+
+// HELPER 2: String builder for the Action Log (e.g., creates "[1010] ")
+String patternToString(int pattern) {
+  String s = "[";
+  s += bitRead(pattern, 3);
+  s += bitRead(pattern, 2);
+  s += bitRead(pattern, 1);
+  s += bitRead(pattern, 0);
+  s += "] ";
+  return s;
+}
+
+void dashboardTask(void * parameter) {
+  for(;;) {
+    // Stream directly to the hardware Serial buffer. 
+    // This requires ZERO dynamic memory allocation and will not lock the RAM!
+    Serial.print("{\"Mode\": "); Serial.print(currentMode);
+    Serial.print(", \"F1_Raw\": "); Serial.print(currentRaw[0]);
+    Serial.print(", \"F1_PC\": "); Serial.print(pcVals[0], 1);
+    Serial.print(", \"F2_Raw\": "); Serial.print(currentRaw[1]);
+    Serial.print(", \"F2_PC\": "); Serial.print(pcVals[1], 1);
+    Serial.print(", \"F3_Raw\": "); Serial.print(currentRaw[2]);
+    Serial.print(", \"F3_PC\": "); Serial.print(pcVals[2], 1);
+    Serial.print(", \"F4_Raw\": "); Serial.print(currentRaw[3]);
+    Serial.print(", \"F4_PC\": "); Serial.print(pcVals[3], 1);
+    
+    Serial.print(", \"History\": \"");
+    printBin4(history[0]); Serial.print(":");
+    printBin4(history[1]); Serial.print(":");
+    printBin4(history[2]); Serial.print(":");
+    printBin4(history[3]); Serial.print("\"");
+    
+    Serial.print(", \"Action\": \"");
+    Serial.print(lastAction);
+    Serial.println("\"}"); // The println finishes the JSON block and sends it
+
+    // Tell Core 0 to pause for 250ms before looping again.
+    vTaskDelay(100 / portTICK_PERIOD_MS);
+  }
+}
+
+void displayRefreshTask(void * parameter) {
+  for(;;) {
+    // Refresh the LEDs
+    sevseg.refreshDisplay();
+    
+    // Yield for exactly 1 millisecond (1000Hz) so the ESP32 watchdog doesn't crash
+    vTaskDelay(1 / portTICK_PERIOD_MS); 
   }
 }
 
@@ -115,62 +203,74 @@ void setup() {
 
   bleKeyboard.begin();
   
-  // Set both LEDs as outputs
   pinMode(PIN_LED_OPEN, OUTPUT);
   pinMode(PIN_LED_CLOSE, OUTPUT);
   
-  // Use INPUT_PULLUP for the switch
   pinMode(PIN_SW_OPEN, INPUT_PULLUP);
   pinMode(PIN_SW_CLOSE, INPUT_PULLUP);
 
-  // 1. Define how many digits your display has
   byte numDigits = 4;
-  
-  // 2. Define the ESP32 pins connected to D1, D2, D3, D4 (Direct connection)
   byte digitPins[] = {25, 26, 27, 32}; 
-  
-  // 3. Define the ESP32 pins connected to Segments A, B, C, D, E, F, G (Through 220-ohm resistors)
-  // Notice there are only 7 pins here because we dropped the DP!
   byte segmentPins[] = {13, 14, 16, 17, 18, 19, 21}; 
   
-  // 4. Crucial Settings for your specific hardware
-  byte hardwareConfig = COMMON_CATHODE; // Your display type
-  bool resistorsOnSegments = true;      // You have resistors on A-G
-  bool updateWithDelays = false;        // Keep false for smooth ESP32 running
-  bool leadingZeros = true;            // True = "0012", False = "  12"
-  bool disableDecPoint = true;          // Set to TRUE because we dropped the DP wire
+  byte hardwareConfig = COMMON_CATHODE; 
+  bool resistorsOnSegments = true;      
+  bool updateWithDelays = false;        
+  bool leadingZeros = true;            
+  bool disableDecPoint = true;          
 
-  // Initialize the display with all our settings
   sevseg.begin(hardwareConfig, numDigits, digitPins, segmentPins, resistorsOnSegments,
   updateWithDelays, leadingZeros, disableDecPoint);
-  
-  // Set brightness (0 to 100). 90 is usually a good sweet spot.
   sevseg.setBrightness(90); 
+
+  // Pin the Dashboard task to Core 0
+  xTaskCreatePinnedToCore(
+    dashboardTask,          /* The function we just made */
+    "DashboardTask",        /* A name for the task */
+    10000,                  /* Stack size (memory reserved for the string building) */
+    NULL,                   /* Task parameters (none needed) */
+    1,                      /* Priority (1 is standard) */
+    &DashboardTaskHandle,   /* The handle we created at the top */
+    0                       /* Pin it to Core 0 */
+  );
+
+  // Pin the high-priority Display task to Core 1
+  xTaskCreatePinnedToCore(
+    displayRefreshTask,     /* The VIP function we just made */
+    "DisplayTask",          /* Name */
+    2048,                   /* Smaller stack size is fine here */
+    NULL,                   /* No parameters */
+    5,                      /* PRIORITY 5: HIGHEST PRIORITY! */
+    &DisplayTaskHandle,     /* The handle */
+    1                       /* Pin it to Core 1 */
+  );
 }
 
 void loop() {
   bool isCalibratingOpen = (digitalRead(PIN_SW_OPEN) == LOW);
+  // bool isCalibratingOpen = false; // has problems, so just not using it for now
   bool isCalibratingClose = (digitalRead(PIN_SW_CLOSE) == LOW);
 
   // --- STATE 1: CALIBRATE OPEN ---
   if (isCalibratingOpen && !calibrationLock) {
-    Serial.println("Calibrating OPEN hand in 3 seconds...");
-    // Pass '0' for mode, and pass the specific OPEN LED pin
+    lastAction = "Calibrating Open";
     runCalibration(0, PIN_LED_OPEN); 
     calibrationLock = true; 
+    lastAction = "Calibration Done";
   } 
   
   // --- STATE 2: CALIBRATE CLOSE ---
   else if (isCalibratingClose && !calibrationLock) {
-    Serial.println("Calibrating CLOSED hand in 3 seconds...");
-    // Pass '1' for mode, and pass the specific CLOSE LED pin
+    lastAction = "Calibrating Close";
     runCalibration(1, PIN_LED_CLOSE); 
     calibrationLock = true; 
+    lastAction = "Calibration Done";
   } 
   
   // --- STATE 3: NORMAL OPERATION ---
   else if (!isCalibratingOpen && !isCalibratingClose) {
     static unsigned long timer = millis();
+    static unsigned long print_timer = millis();
 
     calibrationLock = false; 
 
@@ -179,6 +279,7 @@ void loop() {
       int seven_segment = 0;
       for (int i = 0; i < 4; i++) {
         int rawADC = analogRead(FINGERS[i]);
+        currentRaw[i] = rawADC; 
 
         smoothedADC[i] = (SMOOTHING * rawADC) + ((1.0 - SMOOTHING) * smoothedADC[i]);
         int constrainedADC = constrain((int)smoothedADC[i], minVals[i], maxVals[i]);
@@ -187,24 +288,19 @@ void loop() {
         int displayVal = map(constrainedADC, minVals[i], maxVals[i], 0, 9);
         seven_segment += displayVal * pow(10, 3-i);
 
-        // Serial.print("F"); Serial.print(i+1); Serial.print(": ");
-        // Serial.print(displayVal); Serial.print(" | ");
-        // Serial.print(pcVal); Serial.print("%   ");
-
         pcVals[i] = pcVal;
       }
 
-      // Serial.println();
       sevseg.setNumber(seven_segment); 
     }
-    
-    sevseg.refreshDisplay(); 
 
-    // Check if Bluetooth is connected to your laptop/phone
+    // Tell the function what number to blink, and which LED to use
+    blink(currentMode, PIN_LED_OPEN);
+
+    // Check if Bluetooth is connected
     if (bleKeyboard.isConnected()) {
       int currentPattern = 0;
 
-      // 1. Update true state & build RAW bitmask
       for (int i = 0; i < 4; i++) {
         if (pcVals[i] < 30.0) fingerState[i] = true;
         else if (pcVals[i] > 50.0) fingerState[i] = false;
@@ -212,31 +308,19 @@ void loop() {
         if (fingerState[i]) currentPattern |= (1 << i);
       }
 
-      // 2. CHECK FOR MOVEMENT
       if (currentPattern != latestPattern) {
         latestPattern = currentPattern;
-        patternTimer = millis(); // Hand is moving! Reset stopwatch.
+        patternTimer = millis(); 
       }
 
-      // 3. THE SETTLE TIMER
-      // Has the hand been perfectly still for 150ms?
       if (millis() - patternTimer > SETTLE_TIME) {
         
-        // 4. Act ONLY if this settled pattern is a new one
         if (latestPattern != stablePattern) {
 
-          pushGesture(latestPattern); // Push the CONFIRMED gesture to history
+          pushGesture(latestPattern); 
 
-          Serial.print(history[0], BIN); Serial.print(":");
-          Serial.print(history[1], BIN); Serial.print(":");
-          Serial.print(history[2], BIN); Serial.print(":");
-          Serial.println(history[3], BIN);
-
-          // ==========================================
-          // COMBO: The Rickroll
-          // ==========================================
-          if (history[2] == 0b1011 && history[3] == 0b1111) {
-            Serial.println("RICKROLL INITIATED! May God have mercy on their soul.");
+          if (history[1] == 0b1110 && history[2] == 0b1111 && history[3] == 0b1101) {
+            lastAction = "OPEN GITHUB!";
 
             bleKeyboard.press(KEY_LEFT_GUI); 
             bleKeyboard.press('r');
@@ -245,61 +329,101 @@ void loop() {
 
             delay(400); 
 
-            bleKeyboard.print("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
-            delay(1000); // 1 second delay to ensure typing finishes before Enter
+            bleKeyboard_print_with_delay("https://github.com/anakom-suvonvorn/SmartGlove-Project");
+            delay(1000); 
+            bleKeyboard.write(KEY_RETURN);
+
+            clearHistory();
+          }
+
+          else if (history[1] == 0b1110 && history[2] == 0b1111 && history[3] == 0b1110) {
+            lastAction = "Bread";
+
+            bleKeyboard.press(KEY_LEFT_GUI); 
+            bleKeyboard.press('r');
+            delay(100); 
+            bleKeyboard.releaseAll(); 
+
+            delay(400); 
+
+            bleKeyboard_print_with_delay("D:\\All files\\Me\\university\\circuit\\glove final project\\dashboard.html");
+            delay(1000); 
+            bleKeyboard.write(KEY_RETURN);
+
+            clearHistory(); 
+          }
+
+          // COMBO: The Rickroll
+          else if (history[2] == 0b1011 && history[3] == 0b1111) {
+            lastAction = "RICKROLL INITIATED!";
+
+            bleKeyboard.press(KEY_LEFT_GUI); 
+            bleKeyboard.press('r');
+            delay(100); 
+            bleKeyboard.releaseAll(); 
+
+            delay(400); 
+
+            bleKeyboard_print_with_delay("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+            delay(1000); 
             bleKeyboard.write(KEY_RETURN);
 
             clearHistory(); 
           }
           
-          // ==========================================
           // THE MODE SWITCHER
-          // ==========================================
           else if (latestPattern == 0b0011) {
-            releaseKeys(currentMode, stablePattern); // Release old keys before switching
+            releaseKeys(currentMode, stablePattern); 
             
             currentMode++;
             if (currentMode >= TOTAL_MODES) {
-              currentMode = 0;
+              currentMode = 1;
             }
             
-            Serial.print("Mode Switched to: ");
-            Serial.println(currentMode);
+            lastAction = "Mode Switched";
             
             int modeDisplay = currentMode * 1111;
             sevseg.setNumber(modeDisplay); 
             sevseg.refreshDisplay(); 
 
-            stablePattern = latestPattern; // Update stable memory
-            delay(500); // Optional hard pause to let the user open their hand
+            stablePattern = latestPattern; 
+            delay(500); 
             return;
           }
 
-          // ==========================================
           // NORMAL PRESS / RELEASE
-          // ==========================================
           else {
             releaseKeys(currentMode, stablePattern);
-            pressKeys(currentMode, latestPattern);
+            
+            // Grab the name of the keystroke (e.g., "Play/Pause" or "-")
+            String actionName = pressKeys(currentMode, latestPattern); 
+            
+            // If it's a real action (not "-"), stick the pattern string on the front!
+            if (actionName != "-") {
+              lastAction = patternToString(latestPattern) + actionName; 
+            } else {
+              lastAction = "-"; // Keep it silent if nothing is pressed
+            }
           }
 
-          // Update our officially confirmed state
           stablePattern = latestPattern;
         }
       }
 
-      // 5. COMBO TIMEOUT (Happens continuously in the background)
       if (millis() - lastGestureTime > 3000) {
         clearHistory();
+        if (lastAction != "Waiting...") {
+            lastAction = "Waiting..."; // Reset action text after combo expires
+        }
       }
+    } else {
+        lastAction = "Bluetooth Disconnected";
     }
   }
 }
 
 // --- THE CALIBRATION ROUTINE ---
-// Now it takes 'ledPin' so it knows which light to flash!
 void runCalibration(int mode, int ledPin) {
-  // 1. Blink the SPECIFIC LED 3 times
   for (int i = 0; i < 3; i++) {
     digitalWrite(ledPin, HIGH);
     delay(333);
@@ -307,9 +431,7 @@ void runCalibration(int mode, int ledPin) {
     delay(333);
   }
 
-  // 2. Turn it on solid for the 5-second recording phase
   digitalWrite(ledPin, HIGH);
-  Serial.println("RECORDING... HOLD HAND STILL!");
 
   long sums[4] = {0, 0, 0, 0};
   int readingCount = 0;
@@ -323,7 +445,6 @@ void runCalibration(int mode, int ledPin) {
     delay(10); 
   }
 
-  // 3. The Math Phase
   for (int i = 0; i < 4; i++) {
     int average = sums[i] / readingCount;
     
@@ -334,7 +455,66 @@ void runCalibration(int mode, int ledPin) {
     }
   }
 
-  // Done! Turn the specific LED off.
   digitalWrite(ledPin, LOW);
-  Serial.println("CALIBRATION COMPLETE. RETURN SWITCH TO MIDDLE.");
+}
+
+void blink(int num, int pin) {
+  // If the number is 0, just turn off and do nothing
+  if (num <= 0) {
+    digitalWrite(pin, LOW);
+    return;
+  }
+
+  // If you switch modes, reset the blinker sequence instantly
+  if (currentBlinkTarget != num) {
+    currentBlinkTarget = num;
+    blinkState = 0; 
+    digitalWrite(pin, LOW);
+  }
+
+  // The dynamic state machine
+  if (blinkState == 0) { // LONG PAUSE (2 seconds)
+    if (millis() - blinkTimer > 2000) {
+      longsRemaining = num / 5; // Math handles infinity for you!
+      shortsRemaining = num % 5;
+      
+      if (longsRemaining > 0) blinkState = 1;
+      else if (shortsRemaining > 0) blinkState = 2;
+      
+      if (blinkState != 0) {
+         digitalWrite(pin, HIGH);
+         blinkTimer = millis();
+      }
+    }
+  } 
+  else if (blinkState == 1) { // LONG BLINK (600ms)
+    if (millis() - blinkTimer > 600) {
+      digitalWrite(pin, LOW);
+      longsRemaining--;
+      blinkState = 3;
+      blinkTimer = millis();
+    }
+  }
+  else if (blinkState == 2) { // SHORT BLINK (150ms)
+    if (millis() - blinkTimer > 150) {
+      digitalWrite(pin, LOW);
+      shortsRemaining--;
+      blinkState = 3; 
+      blinkTimer = millis();
+    }
+  }
+  else if (blinkState == 3) { // GAP OFF (200ms)
+    if (millis() - blinkTimer > 200) {
+      if (longsRemaining > 0) {
+        blinkState = 1;
+        digitalWrite(pin, HIGH);
+      } else if (shortsRemaining > 0) {
+        blinkState = 2;
+        digitalWrite(pin, HIGH);
+      } else {
+        blinkState = 0;
+      }
+      blinkTimer = millis();
+    }
+  }
 }
